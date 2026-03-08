@@ -1,0 +1,1074 @@
+import { useState, useEffect, useRef, useCallback, useMemo } from “react”;
+
+// ══════════════════════════════════════════════════
+// THEME
+// ══════════════════════════════════════════════════
+const C = {
+bg:”#07090b”, panel:”#0c0f13”, panel2:”#10141a”,
+border:”#1a2028”, borderHi:”#242c36”,
+accent:”#c8d4dc”, green:”#4ade80”, greenDim:“rgba(74,222,128,0.11)”,
+red:”#f87171”,    redDim:“rgba(248,113,113,0.14)”,
+yellow:”#fbbf24”, yellowDim:“rgba(251,191,36,0.11)”,
+blue:”#7dd3fc”,   blueDim:“rgba(125,211,252,0.10)”,
+silver:”#d0dce6”, silverDim:“rgba(208,220,230,0.07)”,
+text:”#e4edf3”,   muted:”#3e5060”,  dim:”#1e2830”,
+};
+
+// ══════════════════════════════════════════════════
+// HARDWARE PROFILES
+// ══════════════════════════════════════════════════
+const PRINTERS = [
+{id:“hp700”,  name:“HP Latex 700”,  short:“700”,   width:54,dpi:[300,600,1200],hasWhite:false,hasOpus:true, latex:true},
+{id:“hp700w”, name:“HP Latex 700W”, short:“700W”,  width:54,dpi:[300,600,1200],hasWhite:true, hasOpus:true, latex:true},
+{id:“hp780w”, name:“HP Latex 780W”, short:“780W”,  width:64,dpi:[300,600,1200],hasWhite:true, hasOpus:true, latex:true},
+{id:“hp800w”, name:“HP Latex 800W”, short:“800W”,  width:64,dpi:[300,600,1200],hasWhite:true, hasOpus:true, latex:true},
+{id:“hp570”,  name:“HP Latex 570”,  short:“570”,   width:64,dpi:[300,600,1200],hasWhite:false,hasOpus:false,latex:true},
+{id:“hp365”,  name:“HP Latex 365”,  short:“365”,   width:54,dpi:[300,600,1200],hasWhite:false,hasOpus:false,latex:true},
+{id:“hp315”,  name:“HP Latex 315”,  short:“315”,   width:54,dpi:[300,600],     hasWhite:false,hasOpus:false,latex:true},
+{id:“roland”, name:“Roland XF-640”, short:“XF-640”,width:64,dpi:[300,720,1440],hasWhite:true, hasOpus:false,latex:false},
+];
+// HP Latex 64+ Cutter — used in conflict analysis
+const CUTTER64 = {
+name:“HP Latex 64+ Cutter”,maxCutWidth:64,minBleed:0.0625,
+minRegistrationMark:0.25,requiresContourPath:true,
+mediaSupport:[“Vinyl 3mil Gloss”,“Vinyl 3mil Matte”,“Vinyl 6mil”,“Clear BOPP”],
+unsupportedCuts:[“Perf 50/50”,“Mesh”,“Banner 13oz”],
+};
+
+const MEDIA  = [“Vinyl 3mil Gloss”,“Vinyl 3mil Matte”,“Vinyl 6mil”,“Clear BOPP”,“Banner 13oz”,“Canvas 380gsm”,“Backlit Film”,“Perf 50/50”,“Mesh”,“Photo Paper”,“Bond 90gsm”];
+const CUTS   = [“No Cut”,“Contour Cut”,“Kiss Cut”,“Bleed Cut”,“Crop Marks Only”,“Die Cut”];
+const NESTS  = [“Tight Nest”,“Row Nest”,“Grid”,“Manual”];
+const OPUS   = [“OPUS Enhanced”,“OPUS Standard”,“OPUS Lite”,“Manual Override”];
+const COLORS = [“Vivid”,“Standard”,“Natural”,“Backlit Enhanced”,“Matte”];
+const FLEXI  = [“FlexiPRINT”,“FlexiSIGN”,“FlexiDESIGNER”,“RIP Only”];
+const TABS   = [
+{id:“optimize”,icon:“◈”,label:“OPTIMIZE”},
+{id:“export”,  icon:“↗”,label:“EXPORT”},
+{id:“queue”,   icon:“▶”,label:“PRINT”},
+{id:“log”,     icon:“≡”,label:“LOG”},
+];
+
+const uid    = ()=>Math.random().toString(36).slice(2,8).toUpperCase();
+const tstamp = ()=>new Date().toLocaleString(“en-US”,{month:“short”,day:“numeric”,hour:“numeric”,minute:“2-digit”,hour12:true});
+
+// ══════════════════════════════════════════════════
+// THUMBNAIL FACTORY
+// generates efficient downsampled JPEG bitmaps from uploaded art
+// ══════════════════════════════════════════════════
+function makeBitmap(src, maxLong=200, q=0.78) {
+return new Promise(res=>{
+const img=new Image();
+img.onload=()=>{
+const s=Math.min(1,maxLong/Math.max(img.width,img.height));
+const w=Math.max(1,Math.round(img.width*s));
+const h=Math.max(1,Math.round(img.height*s));
+const cv=document.createElement(“canvas”);
+cv.width=w; cv.height=h;
+const ctx=cv.getContext(“2d”);
+ctx.imageSmoothingEnabled=true;
+ctx.imageSmoothingQuality=“high”;
+ctx.drawImage(img,0,0,w,h);
+res(cv.toDataURL(“image/jpeg”,q));
+};
+img.onerror=()=>res(null);
+img.src=src;
+});
+}
+
+// ══════════════════════════════════════════════════
+// COMPOSITE NEST CANVAS RENDERER
+// Draws all job bitmaps onto a single HTML Canvas at correct proportional positions
+// This IS the print preview — real pixels, real art, real layout
+// ══════════════════════════════════════════════════
+function renderNestToCanvas(canvasEl, jobs, printerWidth, settings) {
+if(!canvasEl||!jobs.length) return;
+const PX_PER_IN = 8; // canvas units per inch
+const rollW = printerWidth * PX_PER_IN;
+const GAP = Math.round(parseFloat(settings.spacing||0.125)*PX_PER_IN) || 1;
+const BLEED = Math.round(parseFloat(settings.bleed||0.125)*PX_PER_IN) || 1;
+
+// Expand copies
+const items = jobs.flatMap(j=>
+Array.from({length:Math.max(1,Number(j.copies)||1)},(_,ci)=>({…j,_ci:ci}))
+);
+
+// Sort by height descending for tight nest
+const sorted = settings.nestMode===“Tight Nest”
+? […items].sort((a,b)=>(Number(b.h)||8)-(Number(a.h)||8))
+: items;
+
+// Place items
+const placed=[];
+let cx=0,cy=0,rh=0;
+sorted.forEach(b=>{
+const bw=Math.round(Math.min(Number(b.w)||12,printerWidth)*PX_PER_IN);
+const bh=Math.round((Number(b.h)||8)*PX_PER_IN);
+if(cx+bw>rollW){cx=0;cy+=rh+GAP;rh=0;}
+placed.push({…b,px:cx,py:cy,pw:bw,ph:bh});
+cx+=bw+GAP;
+rh=Math.max(rh,bh);
+});
+
+const totalH = cy+rh;
+canvasEl.width  = rollW;
+canvasEl.height = Math.max(totalH+GAP*4, rollW*0.3);
+const ctx = canvasEl.getContext(“2d”);
+
+// Background — white substrate
+ctx.fillStyle=”#f5f6f7”;
+ctx.fillRect(0,0,canvasEl.width,canvasEl.height);
+
+// Subtle grid
+ctx.strokeStyle=“rgba(0,0,0,0.04)”;
+ctx.lineWidth=0.5;
+for(let x=0;x<rollW;x+=PX_PER_IN*6){
+ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,canvasEl.height);ctx.stroke();
+}
+
+// Draw each job
+placed.forEach(b=>{
+const imgEl=new Image();
+const drawSlot=()=>{
+// Actual artwork
+if(b.thumb){
+const im=new Image();
+im.onload=()=>{
+ctx.save();
+ctx.beginPath();
+ctx.rect(b.px,b.py,b.pw,b.ph);
+ctx.clip();
+ctx.drawImage(im,b.px,b.py,b.pw,b.ph);
+ctx.restore();
+drawOverlays(b);
+};
+im.src=b.thumb;
+} else {
+// Placeholder block
+ctx.fillStyle=“rgba(200,212,220,0.18)”;
+ctx.fillRect(b.px,b.py,b.pw,b.ph);
+ctx.fillStyle=“rgba(100,140,170,0.5)”;
+ctx.font=`bold ${Math.min(b.ph*0.22,14)}px -apple-system,sans-serif`;
+ctx.textAlign=“center”;
+ctx.textBaseline=“middle”;
+ctx.fillText(b.name||“Art”,b.px+b.pw/2,b.py+b.ph/2);
+drawOverlays(b);
+}
+};
+
+```
+const drawOverlays=(b)=>{
+  // Cut path dashed outline
+  if(b.cut&&b.cut!=="No Cut"&&settings.showCut){
+    ctx.save();
+    ctx.strokeStyle="#00cc55";
+    ctx.lineWidth=1;
+    ctx.setLineDash([3,2]);
+    ctx.strokeRect(b.px+BLEED,b.py+BLEED,b.pw-BLEED*2,b.ph-BLEED*2);
+    ctx.restore();
+  }
+  // Registration corner marks
+  if(settings.regMarks){
+    const ms=6, mt=1.5;
+    ctx.save();
+    ctx.strokeStyle="#22cc44";
+    ctx.lineWidth=0.8;
+    [[b.px,b.py],[b.px+b.pw,b.py],[b.px,b.py+b.ph],[b.px+b.pw,b.py+b.ph]].forEach(([rx,ry])=>{
+      const dx=rx===b.px?1:-1, dy=ry===b.py?1:-1;
+      ctx.beginPath();ctx.moveTo(rx,ry+dy*mt);ctx.lineTo(rx,ry+dy*(mt+ms));ctx.stroke();
+      ctx.beginPath();ctx.moveTo(rx+dx*mt,ry);ctx.lineTo(rx+dx*(mt+ms),ry);ctx.stroke();
+    });
+    ctx.restore();
+  }
+  // Crop marks outside box
+  if(settings.cropMarks){
+    const cs=5,cg=3;
+    ctx.save();
+    ctx.strokeStyle="#333";
+    ctx.lineWidth=0.6;
+    [[b.px,b.py],[b.px+b.pw,b.py],[b.px,b.py+b.ph],[b.px+b.pw,b.py+b.ph]].forEach(([rx,ry])=>{
+      const dx=rx===b.px?-1:1,dy=ry===b.py?-1:1;
+      ctx.beginPath();ctx.moveTo(rx+dx*cg,ry);ctx.lineTo(rx+dx*(cg+cs),ry);ctx.stroke();
+      ctx.beginPath();ctx.moveTo(rx,ry+dy*cg);ctx.lineTo(rx,ry+dy*(cg+cs));ctx.stroke();
+    });
+    ctx.restore();
+  }
+  // Border around each piece
+  ctx.save();
+  ctx.strokeStyle="rgba(0,0,0,0.15)";
+  ctx.lineWidth=0.5;
+  ctx.strokeRect(b.px,b.py,b.pw,b.ph);
+  ctx.restore();
+};
+drawSlot();
+```
+
+});
+
+// Roll edge indicator
+ctx.save();
+ctx.strokeStyle=“rgba(150,180,200,0.4)”;
+ctx.lineWidth=1;
+ctx.setLineDash([4,3]);
+ctx.beginPath();ctx.moveTo(rollW,0);ctx.lineTo(rollW,canvasEl.height);ctx.stroke();
+ctx.restore();
+
+// Efficiency calc
+const usedPx = placed.reduce((a,b)=>a+b.pw*b.ph,0);
+const totalPx = rollW*canvasEl.height;
+return totalPx>0?Math.min(98,Math.round((usedPx/totalPx)*100)):0;
+}
+
+// ══════════════════════════════════════════════════
+// AI CONFLICT ENGINE
+// Real HP Latex 700W + HP 64” cutter knowledge base
+// ══════════════════════════════════════════════════
+function analyzeConflicts(jobs, settings, printer) {
+const raw=[];
+const bleed=parseFloat(settings.bleed)||0;
+const dpi=parseInt(settings.dpi)||600;
+const ink=parseInt(settings.inkLimit)||80;
+const speed=parseInt(settings.printSpeed)||70;
+const dryT=parseInt(settings.dryTemp)||65;
+const cureT=parseInt(settings.cureTemp)||80;
+const passes=parseInt(settings.passes)||2;
+const media=settings.media;
+const cut=settings.defaultCut;
+
+// ── Media + Color mode ──
+if(media===“Backlit Film”&&settings.colorMode!==“Backlit Enhanced”)
+raw.push({id:“bklt”,sev:“warn”,title:“Backlit Film requires Backlit Enhanced color mode”,body:`HP Latex 700W produces flat, washed-out output on backlit film without the Backlit Enhanced color profile. Current: ${settings.colorMode}. Switch color mode to avoid a costly reprint.`});
+if(media===“Canvas 380gsm”&&dpi<600)
+raw.push({id:“canvas-dpi”,sev:“warn”,title:“Canvas needs ≥600 DPI — banding risk”,body:`380gsm canvas texture amplifies dot banding below 600 DPI on the HP 700W. Increase DPI or switch to a smoother substrate if speed is critical.`});
+if(media===“Clear BOPP”&&!settings.whiteInk&&printer.hasWhite)
+raw.push({id:“bopp-wh”,sev:“info”,title:“Clear BOPP without white ink — image will be transparent”,body:“Clear BOPP printed without a white ink underlay appears transparent when peeled off the liner. Enable White Ink Underlay in settings for opaque output.”});
+if(media===“Perf 50/50”&&ink>75)
+raw.push({id:“perf-ink”,sev:“error”,title:“Ink limit too high for Perf 50/50”,body:`HP Latex 700W max ink on Perf is 75%. At ${ink}% the ink bleeds through the holes, clogs the platen, and creates adhesion failure on the backing.`});
+if((media===“Vinyl 3mil Gloss”||media===“Vinyl 3mil Matte”)&&ink>85)
+raw.push({id:“vinyl-ink”,sev:“warn”,title:`Ink limit ${ink}% may cause puddling on vinyl`,body:“HP recommends ≤85% ink limit on 3mil calendered vinyl. Higher values slow drying, cause cockling, and reduce cutter registration accuracy on the HP 64+ Cutter.”});
+
+// ── Cutter + Cut type conflicts ──
+if(media===“Perf 50/50”&&cut===“Contour Cut”)
+raw.push({id:“perf-cut”,sev:“error”,title:“HP 64+ Cutter cannot contour-cut Perf vinyl”,body:“Perforated 50/50 vinyl cannot be contour cut — the cutter blade drops into the holes causing skip cuts and blade deflection. Use Bleed Cut and finish by hand.”});
+if(media===“Mesh”&&cut!==“No Cut”&&cut!==“Bleed Cut”)
+raw.push({id:“mesh-cut”,sev:“error”,title:“Mesh cannot be contour or kiss cut”,body:“Mesh substrate distorts under cutter blade pressure. The HP 64+ Cutter will skip and wander on open-weave mesh. Use Bleed Cut only, or No Cut with manual scissors.”});
+if(media===“Banner 13oz”&&cut===“Contour Cut”)
+raw.push({id:“banner-cut”,sev:“warn”,title:“Contour cutting 13oz banner is unreliable”,body:“Banner scrim stretches under cutter force, causing contour path deviation on the HP 64+ Cutter. Use Bleed Cut with hem allowance, or upgrade to 6mil vinyl for contour work.”});
+if(media===“Canvas 380gsm”&&cut!==“No Cut”&&cut!==“Bleed Cut”)
+raw.push({id:“canvas-cut”,sev:“warn”,title:“Canvas: only Bleed Cut is reliable with HP 64+ Cutter”,body:“Canvas stretch and fiber texture make contour/kiss cutting unpredictable. Bleed Cut + manual trim is standard for canvas on the HP 64+ Cutter.”});
+if(cut!==“No Cut”&&bleed<CUTTER64.minBleed)
+raw.push({id:“bleed-low”,sev:“error”,title:`Bleed ${bleed}" is below HP 64" cutter minimum`,body:`The HP Latex 64" cutter requires at least ${CUTTER64.minBleed}" bleed for registration mark detection. At ${bleed}" the camera may miss marks and cut in the wrong position.`});
+if(cut!==“No Cut”&&!settings.regMarks)
+raw.push({id:“regmark-off”,sev:“error”,title:“Registration marks disabled — cutter will not align”,body:“The HP 64+ Cutter relies on printed registration marks to find the cut path. Without them it cannot align the blade to the artwork. Enable Registration Marks.”});
+
+// ── Temperature conflicts ──
+if(dryT>90)
+raw.push({id:“dry-hot”,sev:“error”,title:`Drying temp ${dryT}°C is dangerously high`,body:“HP Latex 700W drying zone max recommended temp is 80–85°C for most media. Above 90°C you risk shrinkage, delamination, and printhead damage from media curl into the ink delivery zone.”});
+if(cureT>100&&(media===“Perf 50/50”||media===“Mesh”))
+raw.push({id:“cure-perf”,sev:“error”,title:`Cure temp ${cureT}°C too high for open-weave media`,body:“Open-weave materials cannot distribute heat evenly. Hot zones in mesh/perf at above 100°C cause warping, color shift, and potential media fire risk in the curing chamber.”});
+if(dryT<55&&passes<=2)
+raw.push({id:“dry-low”,sev:“warn”,title:`Drying temp ${dryT}°C may be too low for ${passes}-pass mode`,body:“HP Latex 700W needs at least 55°C in the drying zone for ink cure at low pass counts. Under-cured ink smears at the take-up roller and contaminates the cutter head.”});
+if(cureT<72&&(media===“Vinyl 3mil Gloss”||media===“Vinyl 3mil Matte”))
+raw.push({id:“cure-low”,sev:“warn”,title:“Cure temp below recommended — scratch resistance reduced”,body:`HP recommends ≥75°C cure zone for vinyl. At ${cureT}°C the latex ink film stays semi-soft, reducing scratch resistance and laminate adhesion.`});
+
+// ── Speed + quality ──
+if(speed>85&&dpi>=1200)
+raw.push({id:“speed-1200”,sev:“warn”,title:“Print speed >85% at 1200 DPI risks banding”,body:`The HP 700W carriage motion at ${speed}% speed exceeds the recommended ceiling for 1200 DPI. Reduce to ≤75% for production-quality 1200 DPI output.`});
+if(passes===1&&(media===“Canvas 380gsm”||media===“Backlit Film”))
+raw.push({id:“1pass”,sev:“warn”,title:“1-pass print on this media will show pass lines”,body:`Canvas and backlit film require at least 2–4 passes on the HP 700W for full ink density and smooth transitions. 1-pass output on ${media} typically fails QC.`});
+
+// ── White ink ──
+if(settings.whiteInk&&!printer.hasWhite)
+raw.push({id:“wh-noink”,sev:“error”,title:“White ink not available on this printer”,body:`${printer.name} does not have the HP Latex White ink system. Select HP Latex 700W or 800W for white ink printing.`});
+if(settings.whiteInk&&media===“Banner 13oz”)
+raw.push({id:“wh-banner”,sev:“warn”,title:“White ink spreads on porous banner fabric”,body:“The wicking action of 13oz banner fabric causes white ink underlay to bleed into the image area. Run a test strip and increase ink drying time before production.”});
+
+// ── Mirror ──
+if(settings.mirror&&media!==“Clear BOPP”&&media!==“Backlit Film”)
+raw.push({id:“mirror-media”,sev:“warn”,title:“Mirror print set but media is opaque”,body:`Mirror/reverse output is intended for transparent substrates viewed from the back (Clear BOPP, backlit film). On ${media} this will produce backwards readable text. Verify this is intentional.`});
+
+// ── OPUS ──
+if(settings.inkOpt&&settings.opusMode===“Manual Override”&&printer.hasOpus)
+raw.push({id:“opus-manual”,sev:“warn”,title:“OPUS Manual Override disables ink optimization”,body:“With Manual Override active, the HP OPUS ink management system is bypassed. All ink limit and drying compensation must be set manually — run test strips before production.”});
+
+// ── Per-job checks ──
+jobs.forEach(j=>{
+const jw=Number(j.w)||0, jh=Number(j.h)||0;
+if(jw>printer.width)
+raw.push({id:`ow-${j.id}`,sev:“error”,title:`"${j.name}" exceeds ${printer.width}" roll width`,body:`Job is ${jw}" wide — the ${printer.name} roll is only ${printer.width}" wide. Scale down the artwork or select a wider printer (HP Latex 800W / Roland XF-640 at 64").`});
+if(jw>CUTTER64.maxCutWidth&&cut!==“No Cut”)
+raw.push({id:`cw-${j.id}`,sev:“error”,title:`"${j.name}" is wider than the HP 64" cutter`,body:`The HP Latex 64" cutter maxes out at 64" cut width. At ${jw}" this job cannot be cut. Use No Cut, or split into two panels with a seam allowance.`});
+if(jw<0.5||jh<0.5)
+raw.push({id:`sz-${j.id}`,sev:“warn”,title:`"${j.name}" dimensions seem too small`,body:`${jw}" × ${jh}" — HP Latex 700W minimum printable area is 0.5" × 0.5". Check units (inches vs mm). A 24mm × 36mm sticker should be entered as 0.94" × 1.42".`});
+if(jw*jh>300&&dpi>=1200)
+raw.push({id:`rip-${j.id}`,sev:“info”,title:`"${j.name}" at 1200 DPI = very large RIP file`,body:`${jw}"×${jh}" at 1200 DPI will produce a ~${Math.round(jw*jh*1200*1200*4/1024/1024)}MB uncompressed raster. FlexiPRINT may be slow. Consider 600 DPI — the difference is invisible beyond 2ft viewing distance.`});
+if(Number(j.copies)>50)
+raw.push({id:`cp-${j.id}`,sev:“info”,title:`"${j.name}" has ${j.copies} copies — consider splitting`,body:`Large copy counts create very long print runs. HP recommends splitting runs over 50 copies into separate queue jobs to allow media inspection, ink level checks, and head cleaning between runs.`});
+});
+
+// ── Nesting roll length ──
+if(jobs.length>0){
+const estLen=jobs.reduce((a,j)=>a+(Number(j.h)||0)*Number(j.copies||1),0)/printer.width*1.15;
+if(estLen>150)
+raw.push({id:“roll-len”,sev:“warn”,title:`Estimated print length ~${Math.round(estLen)}" — check roll stock`,body:`This job set will use approximately ${Math.round(estLen/12)} linear feet of media. Verify you have enough roll loaded before sending to queue, especially for overnight runs.`});
+const hasCut=jobs.some(j=>j.cut&&j.cut!==“No Cut”);
+if(hasCut&&cut===“No Cut”)
+raw.push({id:“cut-mismatch”,sev:“info”,title:“Individual jobs have cut types but global default is No Cut”,body:“Per-job cut settings override the global default in FlexiPRINT. Confirm the HP 64+ Cutter is calibrated and connected before export.”});
+}
+
+// Dedupe
+const seen=new Set();
+return raw.filter(a=>{ if(seen.has(a.id))return false; seen.add(a.id); return true; });
+}
+
+// ══════════════════════════════════════════════════
+// LOGO
+// ══════════════════════════════════════════════════
+function SignForgeLogo({size=28}) {
+return (
+<svg width={size} height={size*1.15} viewBox="0 0 100 115" fill="none">
+<defs>
+<linearGradient id="lg1" x1="50" y1="0" x2="20" y2="75" gradientUnits="userSpaceOnUse"><stop offset="0%" stopColor="#fff"/><stop offset="100%" stopColor="#7a9ab0"/></linearGradient>
+<linearGradient id="lg2" x1="50" y1="0" x2="80" y2="75" gradientUnits="userSpaceOnUse"><stop offset="0%" stopColor="#c8d8e8"/><stop offset="100%" stopColor="#3a5a70"/></linearGradient>
+<linearGradient id="lg3" x1="30" y1="60" x2="70" y2="110" gradientUnits="userSpaceOnUse"><stop offset="0%" stopColor="#a0bcd0"/><stop offset="100%" stopColor="#2a4050"/></linearGradient>
+<linearGradient id="lg4" x1="50" y1="60" x2="50" y2="115" gradientUnits="userSpaceOnUse"><stop offset="0%" stopColor="#6a8ca0"/><stop offset="100%" stopColor="#1a2830"/></linearGradient>
+</defs>
+<polygon points="50,2 18,68 50,58" fill="url(#lg1)"/>
+<polygon points="50,2 82,68 50,58" fill="url(#lg2)"/>
+<polygon points="18,68 50,58 50,112 32,80" fill="url(#lg3)"/>
+<polygon points="82,68 50,58 50,112 68,80" fill="url(#lg4)"/>
+<line x1="50" y1="2" x2="50" y2="112" stroke="rgba(255,255,255,0.2)" strokeWidth="0.8"/>
+</svg>
+);
+}
+
+// ══════════════════════════════════════════════════
+// ATOMS
+// ══════════════════════════════════════════════════
+function Toggle({val,set,color=C.green}) {
+return <div onClick={()=>set(!val)} style={{width:46,height:26,borderRadius:13,background:val?color:”#182028”,cursor:“pointer”,position:“relative”,transition:“background 0.22s”,flexShrink:0,border:`1px solid ${val?color+"55":"#1e2c38"}`}}>
+<div style={{position:“absolute”,top:2,left:val?20:2,width:20,height:20,borderRadius:10,background:val?”#fff”:”#2e4050”,transition:“left 0.2s”,boxShadow:“0 1px 4px rgba(0,0,0,0.5)”}}/>
+
+  </div>;
+}
+function Sel({value,onChange,options,style={}}) {
+  return <select value={value} onChange={e=>onChange(e.target.value)} style={{width:"100%",padding:"9px 12px",background:C.panel2,border:`1px solid ${C.border}`,borderRadius:9,color:C.text,fontSize:14,fontFamily:"inherit",outline:"none",WebkitAppearance:"none",cursor:"pointer",backgroundImage:`url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6'%3E%3Cpath d='M0 0l4.5 6 4.5-6z' fill='%23c8d4dc'/%3E%3C/svg%3E")`,backgroundRepeat:"no-repeat",backgroundPosition:"right 10px center",...style}}>
+    {options.map(o=><option key={o} value={o} style={{background:C.panel}}>{o}</option>)}
+  </select>;
+}
+function NIn({value,onChange,unit="",min=0,max=9999,step=1}) {
+  return <div style={{position:"relative"}}>
+    <input type="number" value={value} min={min} max={max} step={step} onChange={e=>onChange(e.target.value)}
+      style={{width:"100%",padding:"9px 12px",paddingRight:unit?30:12,background:C.panel2,border:`1px solid ${C.border}`,borderRadius:9,color:C.text,fontSize:14,fontFamily:"inherit",outline:"none",boxSizing:"border-box"}}/>
+    {unit&&<span style={{position:"absolute",right:8,top:"50%",transform:"translateY(-50%)",fontSize:10,color:C.muted,pointerEvents:"none"}}>{unit}</span>}
+  </div>;
+}
+function FL({label,children,mb=10}) {
+  return <div style={{marginBottom:mb}}>
+    <div style={{fontSize:9,fontWeight:700,color:C.muted,letterSpacing:"0.11em",textTransform:"uppercase",marginBottom:4}}>{label}</div>
+    {children}
+  </div>;
+}
+function Card({title,icon,accent=C.border,children}) {
+  return <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:13,marginBottom:10,overflow:"hidden"}}>
+    {title&&<div style={{display:"flex",alignItems:"center",gap:7,padding:"10px 13px",borderBottom:`1px solid ${C.border}`,background:C.panel2}}>
+      {icon&&<span style={{fontSize:12,opacity:0.6}}>{icon}</span>}
+      <span style={{fontSize:12,fontWeight:700,color:C.accent,letterSpacing:"0.04em"}}>{title}</span>
+      <div style={{width:2,height:11,background:accent,borderRadius:1,marginLeft:"auto",opacity:0.5}}/>
+    </div>}
+    <div style={{padding:12}}>{children}</div>
+  </div>;
+}
+function G2({children,gap=8,mb=10}) {
+  return <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap,marginBottom:mb}}>{children}</div>;
+}
+function Btn({children,onClick,variant="primary",disabled=false,fullWidth=false,style={}}) {
+  const V={
+    primary:{bg:"rgba(200,212,220,0.10)",border:`1px solid rgba(200,212,220,0.18)`,color:C.accent},
+    green:  {bg:C.greenDim,border:`1px solid rgba(74,222,128,0.28)`,color:C.green},
+    outline:{bg:"transparent",border:`1px solid ${C.border}`,color:C.text},
+    danger: {bg:C.redDim,border:`1px solid rgba(248,113,113,0.28)`,color:C.red},
+    yellow: {bg:C.yellowDim,border:`1px solid rgba(251,191,36,0.28)`,color:C.yellow},
+  }[variant]||{};
+  return <button onClick={onClick} disabled={disabled} style={{background:V.bg,border:V.border,color:V.color,padding:"10px 15px",borderRadius:9,fontWeight:700,fontSize:13,cursor:disabled?"not-allowed":"pointer",opacity:disabled?0.35:1,transition:"all 0.17s",fontFamily:"inherit",width:fullWidth?"100%":"auto",touchAction:"manipulation",...style}}>{children}</button>;
+}
+function Badge({status}) {
+  const M={
+    printing:{bg:C.greenDim,color:C.green,dot:C.green,label:"Printing"},
+    queued:  {bg:"rgba(255,255,255,0.03)",color:C.muted,dot:C.muted,label:"Queued"},
+    paused:  {bg:C.yellowDim,color:C.yellow,dot:C.yellow,label:"Paused"},
+    done:    {bg:C.greenDim,color:C.green,dot:C.green,label:"Done"},
+    exported:{bg:C.silverDim,color:C.silver,dot:C.silver,label:"Exported"},
+    waiting: {bg:C.silverDim,color:C.silver,dot:C.silver,label:"Waiting"},
+  }[status]||{bg:C.panel2,color:C.muted,dot:C.muted,label:status};
+  return <div style={{display:"flex",alignItems:"center",gap:5,background:M.bg,padding:"3px 9px",borderRadius:20,flexShrink:0}}>
+    <div style={{width:5,height:5,borderRadius:"50%",background:M.dot}}/>
+    <span style={{fontSize:10,fontWeight:700,color:M.color}}>{M.label}</span>
+  </div>;
+}
+
+// ══════════════════════════════════════════════════
+// AI ALERT PANEL
+// ══════════════════════════════════════════════════
+const SEV_COLOR={error:C.red,warn:C.yellow,info:C.blue};
+const SEV_BG   ={error:C.redDim,warn:C.yellowDim,info:C.blueDim};
+const SEV_ICON ={error:“⛔”,warn:“⚠️”,info:“ℹ️”};
+
+function AlertPanel({alerts,onDismiss}) {
+const [open,setOpen]=useState(null);
+if(!alerts.length) return null;
+const errs=alerts.filter(a=>a.sev===“error”).length;
+const warns=alerts.filter(a=>a.sev===“warn”).length;
+const infos=alerts.filter(a=>a.sev===“info”).length;
+return (
+<div style={{marginBottom:10}}>
+<div style={{background:“rgba(248,113,113,0.07)”,border:`1px solid rgba(248,113,113,0.22)`,borderRadius:12,padding:“10px 12px”,marginBottom:6}}>
+<div style={{display:“flex”,alignItems:“center”,gap:8}}>
+<span style={{fontSize:16}}>🔔</span>
+<div style={{flex:1}}>
+<div style={{fontSize:12,fontWeight:700,color:C.text}}>SignForge AI — Workflow Conflicts</div>
+<div style={{fontSize:10,color:C.muted,marginTop:2,display:“flex”,gap:10}}>
+{errs>0&&<span style={{color:C.red,fontWeight:700}}>{errs} Error{errs>1?“s”:””}</span>}
+{warns>0&&<span style={{color:C.yellow,fontWeight:700}}>{warns} Warning{warns>1?“s”:””}</span>}
+{infos>0&&<span style={{color:C.blue,fontWeight:700}}>{infos} Note{infos>1?“s”:””}</span>}
+</div>
+</div>
+<div style={{fontSize:9,color:C.muted,textAlign:“right”}}>HP 700W<br/>+ 64” Cutter</div>
+</div>
+</div>
+{alerts.map(a=>(
+<div key={a.id} style={{background:SEV_BG[a.sev],border:`1px solid ${SEV_COLOR[a.sev]}30`,borderRadius:10,marginBottom:5,overflow:“hidden”}}>
+<div onClick={()=>setOpen(p=>p===a.id?null:a.id)}
+style={{display:“flex”,alignItems:“center”,gap:7,padding:“8px 11px”,cursor:“pointer”,userSelect:“none”}}>
+<span style={{fontSize:12,flexShrink:0}}>{SEV_ICON[a.sev]}</span>
+<span style={{fontSize:11,fontWeight:700,color:SEV_COLOR[a.sev],flex:1,lineHeight:1.35}}>{a.title}</span>
+<button onClick={e=>{e.stopPropagation();onDismiss(a.id);}}
+style={{background:“none”,border:“none”,color:C.muted,fontSize:15,cursor:“pointer”,padding:“0 3px”,lineHeight:1,flexShrink:0}}>×</button>
+<span style={{fontSize:9,color:C.muted,flexShrink:0}}>{open===a.id?“▴”:“▾”}</span>
+</div>
+{open===a.id&&(
+<div style={{padding:“0 11px 10px 30px”,fontSize:11,color:C.text,lineHeight:1.65,borderTop:`1px solid ${SEV_COLOR[a.sev]}20`,paddingTop:8}}>
+{a.body}
+</div>
+)}
+</div>
+))}
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════
+// INLINE SETTINGS
+// ══════════════════════════════════════════════════
+function InlineSettings({settings,setSettings,printer,printerIdx,setPrinterIdx,open,onToggle}) {
+const s=settings, ss=k=>v=>setSettings(p=>({…p,[k]:v}));
+return (
+<div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:13,marginBottom:10,overflow:“hidden”}}>
+<div onClick={onToggle} style={{display:“flex”,alignItems:“center”,gap:8,padding:“11px 13px”,cursor:“pointer”,background:C.panel2,borderBottom:open?`1px solid ${C.border}`:“none”,userSelect:“none”}}>
+<span style={{fontSize:13,opacity:0.6}}>⚙</span>
+<span style={{fontSize:12,fontWeight:700,color:C.accent,flex:1}}>Print Settings</span>
+<span style={{fontSize:10,color:C.muted}}>{printer.short} · {s.dpi}dpi · {s.media.split(” “).slice(0,2).join(” “)}</span>
+<span style={{fontSize:11,color:C.muted,marginLeft:5,display:“inline-block”,transform:open?“rotate(180deg)”:“none”,transition:“transform 0.2s”}}>▾</span>
+</div>
+{open&&<div style={{padding:12}}>
+<FL label="Printer" mb={10}>
+<select value={printerIdx} onChange={e=>setPrinterIdx(Number(e.target.value))}
+style={{width:“100%”,padding:“9px 12px”,background:C.panel2,border:`1px solid ${C.border}`,borderRadius:9,color:C.text,fontSize:14,fontFamily:“inherit”,outline:“none”,WebkitAppearance:“none”,cursor:“pointer”,backgroundImage:`url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='9' height='6'%3E%3Cpath d='M0 0l4.5 6 4.5-6z' fill='%23c8d4dc'/%3E%3C/svg%3E")`,backgroundRepeat:“no-repeat”,backgroundPosition:“right 10px center”}}>
+{PRINTERS.map((p,i)=><option key={p.id} value={i} style={{background:C.panel}}>{p.name} ({p.width}”)</option>)}
+</select>
+</FL>
+<div style={{display:“flex”,gap:5,marginBottom:11,flexWrap:“wrap”}}>
+{[printer.width+’” roll’,printer.hasWhite?“CMYK+W”:“CMYK”,printer.hasOpus?“OPUS”:“No OPUS”,“≤”+Math.max(…printer.dpi)+“dpi”].map(t=>(
+<div key={t} style={{fontSize:9,fontWeight:700,color:C.muted,background:“rgba(255,255,255,0.04)”,border:`1px solid ${C.border}`,borderRadius:5,padding:“2px 7px”}}>{t}</div>
+))}
+</div>
+<G2><FL label="Media" mb={0}><Sel value={s.media} onChange={ss(“media”)} options={MEDIA}/></FL>
+<FL label="DPI" mb={0}><Sel value={s.dpi} onChange={ss(“dpi”)} options={printer.dpi.map(String)}/></FL></G2>
+<G2><FL label="Color Mode" mb={0}><Sel value={s.colorMode} onChange={ss(“colorMode”)} options={COLORS}/></FL>
+<FL label="Passes" mb={0}><Sel value={s.passes} onChange={ss(“passes”)} options={[“1”,“2”,“4”,“6”,“8”]}/></FL></G2>
+<G2><FL label="Default Cut" mb={0}><Sel value={s.defaultCut} onChange={ss(“defaultCut”)} options={CUTS}/></FL>
+<FL label="Nest Mode" mb={0}><Sel value={s.nestMode} onChange={ss(“nestMode”)} options={NESTS}/></FL></G2>
+<G2 mb={11}><FL label="Spacing" mb={0}><NIn value={s.spacing} onChange={ss(“spacing”)} unit=“in” step={0.125}/></FL>
+<FL label="Bleed" mb={0}><NIn value={s.bleed} onChange={ss(“bleed”)} unit=“in” step={0.0625}/></FL></G2>
+<div style={{borderTop:`1px solid ${C.border}`,paddingTop:7}}>
+{[[“Show cut outlines”,“showCut”],[“Registration marks”,“regMarks”],[“Crop marks”,“cropMarks”],
+…(printer.hasWhite?[[“White ink underlay”,“whiteInk”]]:[]),
+[“Mirror print”,“mirror”],[“Weed border”,“weedBorder”]
+].map(([l,k])=>(
+<div key={k} style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”,padding:“7px 0”,borderBottom:`1px solid ${C.border}28`}}>
+<span style={{fontSize:12,color:C.text}}>{l}</span>
+<Toggle val={s[k]} set={ss(k)} color={k===“mirror”?C.yellow:k===“whiteInk”?C.silver:C.green}/>
+</div>
+))}
+</div>
+{printer.hasOpus&&<div style={{marginTop:10}}>
+<FL label="OPUS Mode" mb={8}><Sel value={s.opusMode} onChange={ss(“opusMode”)} options={OPUS}/></FL>
+{[[“Ink Optimization”,“inkOpt”],[“Head Alignment”,“headAlign”],[“Ext. Dry Time”,“dryExtend”]].map(([l,k])=>(
+<div key={k} style={{display:“flex”,justifyContent:“space-between”,alignItems:“center”,padding:“7px 0”,borderBottom:`1px solid ${C.border}28`}}>
+<span style={{fontSize:12,color:C.text}}>{l}</span>
+<Toggle val={s[k]} set={ss(k)} color="#a78bfa"/>
+</div>
+))}
+</div>}
+<div style={{marginTop:10}}>
+<G2 mb={8}><FL label="Dry Temp" mb={0}><NIn value={s.dryTemp} onChange={ss(“dryTemp”)} unit=“°C” max={100}/></FL>
+<FL label="Cure Temp" mb={0}><NIn value={s.cureTemp} onChange={ss(“cureTemp”)} unit=“°C” max={120}/></FL></G2>
+<G2 mb={0}><FL label="Print Speed" mb={0}><NIn value={s.printSpeed} onChange={ss(“printSpeed”)} unit=”%” max={100}/></FL>
+<FL label="Ink Limit" mb={0}><NIn value={s.inkLimit} onChange={ss(“inkLimit”)} unit=”%” max={100}/></FL></G2>
+</div>
+</div>}
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════
+// NEST WIDGET — live bitmap nest canvas, shared by Optimize + Export
+// Real art thumbnails rendered to HTML Canvas at true proportional positions
+// ══════════════════════════════════════════════════
+function NestWidget({jobs, printer, settings, compact=false}) {
+const canvasRef = useRef();
+const [eff, setEff] = useState(0);
+const [isReady, setIsReady] = useState(false);
+
+useEffect(()=>{
+const cv = canvasRef.current;
+if(!cv) return;
+if(!jobs.length){
+const PX = compact ? 240 : 320;
+cv.width = PX; cv.height = compact ? 80 : 110;
+const ctx = cv.getContext(“2d”);
+ctx.fillStyle = “#0a0d11”;
+ctx.fillRect(0,0,cv.width,cv.height);
+// Empty state message
+ctx.fillStyle = “#1e2830”;
+ctx.font = `${compact?10:12}px -apple-system,sans-serif`;
+ctx.textAlign = “center”;
+ctx.textBaseline = “middle”;
+ctx.fillText(“Upload artwork to see live nest preview”, cv.width/2, cv.height/2);
+setEff(0); setIsReady(false);
+return;
+}
+// Wait a tick so all img.src assignments from the last render have fired
+const timer = setTimeout(()=>{
+const e = renderNestToCanvas(cv, jobs, printer.width, settings);
+setEff(e||0);
+setIsReady(true);
+}, 80);
+return ()=>clearTimeout(timer);
+}, [jobs, printer.width, settings, compact]);
+
+const PX_PER_IN = 8;
+const rollW = printer.width * PX_PER_IN;
+const scale = (compact ? 240 : 320) / rollW;
+
+return (
+<div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:13,overflow:“hidden”,marginBottom:10}}>
+{/* Header bar */}
+<div style={{display:“flex”,alignItems:“center”,gap:7,padding:“9px 12px”,borderBottom:`1px solid ${C.border}`,background:C.panel2}}>
+<span style={{fontSize:12,opacity:0.55}}>◱</span>
+<span style={{fontSize:11,fontWeight:700,color:C.accent,letterSpacing:“0.03em”}}>
+{compact ? “Live Nest Preview” : “Optimized Nest — Print Preview”}
+</span>
+{isReady && (
+<div style={{marginLeft:“auto”,display:“flex”,alignItems:“center”,gap:5,
+background:C.greenDim,border:`1px solid ${C.green}33`,borderRadius:20,padding:“2px 8px”}}>
+<div style={{width:4,height:4,borderRadius:“50%”,background:C.green,animation:“pulse 2s infinite”}}/>
+<span style={{fontSize:9,color:C.green,fontWeight:700}}>{eff}% EFF</span>
+</div>
+)}
+{!isReady && jobs.length===0 && (
+<span style={{marginLeft:“auto”,fontSize:9,color:C.muted}}>add files above</span>
+)}
+{!isReady && jobs.length>0 && (
+<span style={{marginLeft:“auto”,fontSize:9,color:C.muted}}>rendering…</span>
+)}
+</div>
+
+```
+  {/* Canvas — scrollable, shows real art bitmaps */}
+  <div style={{overflowX:"auto",overflowY:"hidden",background:"#070a0c",
+    maxHeight: compact ? 220 : 360, minHeight: compact ? 80 : 110}}>
+    <canvas ref={canvasRef}
+      style={{display:"block",imageRendering:"auto",
+        maxWidth:"100%",height:"auto",
+        transition:"opacity 0.3s",opacity:isReady||!jobs.length?1:0.4}}/>
+  </div>
+
+  {/* Footer: legend + roll info */}
+  {isReady && (
+    <div style={{display:"flex",gap:10,padding:"5px 11px",borderTop:`1px solid ${C.border}`,
+      background:C.panel2,flexWrap:"wrap",alignItems:"center"}}>
+      {[[C.green,"─ ─","Cut"],[C.green,"⌐","Reg"],["#666","╋","Crop"]].map(([col,sym,lbl])=>(
+        <div key={lbl} style={{display:"flex",alignItems:"center",gap:3}}>
+          <span style={{fontSize:9,color:col,fontWeight:700,fontFamily:"monospace"}}>{sym}</span>
+          <span style={{fontSize:8,color:C.muted}}>{lbl}</span>
+        </div>
+      ))}
+      <div style={{marginLeft:"auto",fontSize:8,color:C.muted}}>
+        {printer.short} · {printer.width}" · {settings.nestMode}
+      </div>
+      <div style={{fontSize:8,color:C.red}}>
+        {100-eff}% waste
+      </div>
+    </div>
+  )}
+</div>
+```
+
+);
+}
+
+// ══════════════════════════════════════════════════
+// OPTIMIZE VIEW
+// ══════════════════════════════════════════════════
+function OptimizeView({jobs,setJobs,settings,setSettings,printer,printerIdx,setPrinterIdx,onQueue,onNext,alerts,onDismiss}) {
+const fileRef=useRef();
+const [settingsOpen,setSettingsOpen]=useState(true);
+
+const handleFiles=useCallback(async files=>{
+const arr=Array.from(files).filter(f=>f.type.startsWith(“image/”));
+for(const file of arr){
+await new Promise(resolve=>{
+const r=new FileReader();
+r.onload=async e=>{
+const src=e.target.result;
+const thumb=await makeBitmap(src,220,0.78);   // nest canvas bitmap
+const card =await makeBitmap(src, 90,0.72);   // job card thumbnail
+const img=new Image();
+img.onload=()=>{
+let w=Math.round(img.width/96)||18, h=Math.round(img.height/96)||12;
+if(w>printer.width){h=Math.round(h*(printer.width/w));w=printer.width;}
+setJobs(prev=>[…prev,{
+id:uid(),name:file.name.replace(/.[^.]+$/,””),
+preview:card||src, thumb:thumb||src,
+w:Math.max(w,4),h:Math.max(h,3),
+copies:1,cut:settings.defaultCut,media:settings.media,
+warn:w>=printer.width
+}]);
+resolve();
+};
+img.onerror=()=>resolve();
+img.src=src;
+};
+r.onerror=()=>resolve();
+r.readAsDataURL(file);
+});
+}
+},[printer.width,settings.defaultCut,settings.media]);
+
+const upd=(id,k,v)=>setJobs(j=>j.map(x=>x.id===id?{…x,[k]:v}:x));
+const del=id=>setJobs(j=>j.filter(x=>x.id!==id));
+const total=jobs.reduce((a,j)=>a+Number(j.copies||1),0);
+
+return (
+<div>
+<AlertPanel alerts={alerts} onDismiss={onDismiss}/>
+
+```
+  {/* Upload drop zone */}
+  <div onClick={()=>fileRef.current?.click()}
+    style={{border:`1px dashed ${jobs.length>0?C.borderHi:"#1a2028"}`,borderRadius:13,padding:16,textAlign:"center",cursor:"pointer",marginBottom:10,background:jobs.length>0?"rgba(200,212,220,0.025)":"rgba(255,255,255,0.01)",transition:"all 0.2s"}}>
+    <div style={{fontSize:22,marginBottom:4,opacity:0.45}}>{jobs.length>0?"🎨":"⬆"}</div>
+    <div style={{fontWeight:700,color:C.text,fontSize:14,marginBottom:3}}>
+      {jobs.length>0?`${jobs.length} file${jobs.length>1?"s":""} · tap to add more`:"Drop or tap to upload artwork"}
+    </div>
+    <div style={{color:C.muted,fontSize:11}}>PNG · JPG · PDF · AI · SVG · EPS</div>
+    <div style={{color:C.dim,fontSize:10,marginTop:4}}>Files auto-nest in real-time on the Export tab</div>
+    <input ref={fileRef} type="file" accept="image/*,.pdf,.eps,.ai,.svg" multiple style={{display:"none"}} onChange={e=>handleFiles(e.target.files)}/>
+  </div>
+
+  {/* Live nest widget — auto-updates as files are added */}
+  <NestWidget jobs={jobs} printer={printer} settings={settings} compact={true}/>
+
+  {/* Settings panel */}
+  <InlineSettings settings={settings} setSettings={setSettings} printer={printer} printerIdx={printerIdx} setPrinterIdx={setPrinterIdx} open={settingsOpen} onToggle={()=>setSettingsOpen(o=>!o)}/>
+
+  {/* Job list */}
+  {jobs.length>0&&<>
+    <div style={{fontSize:11,color:C.muted,fontWeight:600,marginBottom:7,display:"flex",justifyContent:"space-between",alignItems:"center"}}>
+      <span>{jobs.length} job{jobs.length>1?"s":""} · {total} copies total</span>
+      <span style={{color:C.red,cursor:"pointer"}} onClick={()=>setJobs([])}>Clear all</span>
+    </div>
+    {jobs.map(j=>(
+      <div key={j.id} style={{background:C.panel,border:`1px solid ${j.warn?C.red+"44":C.border}`,borderRadius:12,marginBottom:8,overflow:"hidden"}}>
+        <div style={{display:"flex",gap:9,padding:"10px 10px 7px",alignItems:"flex-start"}}>
+          {j.preview
+            ?<img src={j.preview} style={{width:44,height:44,borderRadius:7,objectFit:"cover",border:`1px solid ${C.border}`,flexShrink:0}}/>
+            :<div style={{width:44,height:44,borderRadius:7,background:C.panel2,display:"flex",alignItems:"center",justifyContent:"center",fontSize:18,flexShrink:0}}>🖼</div>}
+          <div style={{flex:1,minWidth:0}}>
+            <div style={{fontWeight:700,fontSize:12,color:C.text,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{j.name}</div>
+            <div style={{fontSize:10,color:C.muted,marginTop:2}}>{j.w}" × {j.h}" · {j.media}</div>
+            {j.warn&&<div style={{fontSize:9,color:C.red,marginTop:1,fontWeight:700}}>⚠ Scaled to fit {printer.width}" roll</div>}
+          </div>
+          <button onClick={()=>del(j.id)} style={{background:C.redDim,border:`1px solid ${C.red}30`,borderRadius:6,padding:"3px 8px",color:C.red,fontSize:11,fontWeight:700,cursor:"pointer",flexShrink:0}}>✕</button>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr 1fr",gap:6,padding:"0 10px 7px"}}>
+          <FL label="W (in)" mb={0}><NIn value={j.w} onChange={v=>upd(j.id,"w",Math.min(Number(v),printer.width))} unit="in" min={1} max={printer.width}/></FL>
+          <FL label="H (in)" mb={0}><NIn value={j.h} onChange={v=>upd(j.id,"h",Number(v))} unit="in" min={1}/></FL>
+          <FL label="Copies" mb={0}><NIn value={j.copies} onChange={v=>upd(j.id,"copies",Math.max(1,Number(v)))} min={1}/></FL>
+        </div>
+        <div style={{padding:"0 10px 10px"}}>
+          <FL label="Cut Type" mb={0}><Sel value={j.cut} onChange={v=>upd(j.id,"cut",v)} options={CUTS}/></FL>
+        </div>
+      </div>
+    ))}
+    <Btn variant="green" onClick={onNext} fullWidth style={{marginTop:4,fontSize:15,padding:"14px",letterSpacing:"0.03em"}}>
+      Next — Review &amp; Export  →
+    </Btn>
+  </>}
+</div>
+```
+
+);
+}
+
+// ══════════════════════════════════════════════════
+// QUEUE VIEW
+// ══════════════════════════════════════════════════
+function QueueView({queue,setQueue}) {
+const toggle=id=>setQueue(q=>q.map(x=>x.id===id?{…x,status:x.status===“printing”?“paused”:x.status===“paused”?“printing”:x.status}:x));
+const remove=id=>setQueue(q=>q.filter(x=>x.id!==id));
+const promote=id=>setQueue(q=>{const i=q.findIndex(x=>x.id===id);if(i<=0)return q;const n=[…q];[n[i-1],n[i]]=[n[i],n[i-1]];return n;});
+return (
+<div>
+<div style={{marginBottom:14}}>
+<div style={{fontSize:20,fontWeight:800,color:C.text}}>Print Queue</div>
+<div style={{fontSize:12,color:C.muted,marginTop:2}}>{queue.length} job{queue.length!==1?“s”:””} · {queue.filter(j=>j.status===“printing”).length} printing</div>
+</div>
+{queue.length===0&&<div style={{textAlign:“center”,padding:“46px 20px”,color:C.muted,fontSize:13,background:C.panel,borderRadius:13,border:`1px solid ${C.border}`}}>No jobs queued yet.<br/>Upload art on Optimize tab.</div>}
+{queue.map(j=>(
+<div key={j.id} style={{background:C.panel,border:`1px solid ${j.status==="printing"?C.green+"44":C.border}`,borderRadius:14,marginBottom:10,overflow:“hidden”,boxShadow:j.status===“printing”?`0 0 16px rgba(74,222,128,0.05)`:“none”}}>
+<div style={{padding:“12px 12px 8px”}}>
+<div style={{display:“flex”,justifyContent:“space-between”,alignItems:“flex-start”,marginBottom:4}}>
+<div style={{flex:1,minWidth:0,marginRight:8}}>
+<div style={{fontSize:14,fontWeight:700,color:C.text,overflow:“hidden”,textOverflow:“ellipsis”,whiteSpace:“nowrap”}}>{j.name}</div>
+<div style={{fontSize:10,color:C.muted,marginTop:2}}>{j.media} · {j.w}“×{j.h}” · {j.copies} cop{j.copies===1?“y”:“ies”} · {j.cut}</div>
+</div>
+<Badge status={j.status}/>
+</div>
+{j.progress>0&&<div style={{marginTop:9}}>
+<div style={{display:“flex”,justifyContent:“space-between”,marginBottom:3}}>
+<span style={{fontSize:10,color:C.muted}}>Progress</span>
+<span style={{fontSize:10,fontWeight:700,color:j.status===“printing”?C.green:C.yellow}}>{j.progress}%</span>
+</div>
+<div style={{height:3,background:C.panel2,borderRadius:2}}>
+<div style={{width:`${j.progress}%`,height:“100%”,background:j.status===“printing”?C.green:C.yellow,borderRadius:2,transition:“width 0.5s”}}/>
+</div>
+</div>}
+</div>
+<div style={{padding:“0 10px 10px”,display:“flex”,gap:6}}>
+{j.status===“printing”&&<Btn variant=“yellow” onClick={()=>toggle(j.id)} style={{flex:1,padding:“9px”}}>⏸ Pause</Btn>}
+{j.status===“paused”  &&<Btn variant=“green”  onClick={()=>toggle(j.id)} style={{flex:1,padding:“9px”}}>▶ Resume</Btn>}
+{(j.status===“queued”||j.status===“waiting”)&&<Btn variant=“primary” onClick={()=>promote(j.id)} style={{flex:1,padding:“9px”}}>▲ Promote</Btn>}
+<button onClick={()=>remove(j.id)} style={{width:40,background:C.redDim,border:`1px solid ${C.red}30`,borderRadius:9,color:C.red,fontSize:16,fontWeight:700,cursor:“pointer”}}>×</button>
+</div>
+</div>
+))}
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════
+// LOG VIEW
+// ══════════════════════════════════════════════════
+function LogView({log}) {
+const [sel,setSel]=useState(null);
+if(sel) return (
+<div>
+<div style={{display:“flex”,gap:10,alignItems:“center”,marginBottom:14}}>
+<Btn variant=“outline” onClick={()=>setSel(null)} style={{padding:“7px 12px”,fontSize:12}}>← Back</Btn>
+<div><div style={{fontWeight:700,color:C.text,fontSize:14}}>{sel.name}</div><div style={{fontSize:11,color:C.muted}}>{sel.timestamp}</div></div>
+</div>
+<div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:13,overflow:“hidden”,marginBottom:10}}>
+{[[“Printer”,sel.printer],[“Media”,sel.media],[“Size”,`${sel.w}" × ${sel.h}"`],[“Copies”,sel.copies],[“Cut”,sel.cut],[“DPI”,sel.dpi+” DPI”],[“Color”,sel.colorMode],[“Nest”,sel.nestMode],[“Status”,sel.status]].map(([k,v],i,a)=>(
+<div key={k} style={{display:“flex”,justifyContent:“space-between”,padding:“10px 14px”,borderBottom:i<a.length-1?`1px solid ${C.border}`:“none”}}>
+<span style={{fontSize:12,color:C.muted}}>{k}</span>
+<span style={{fontSize:12,fontWeight:700,color:C.text}}>{v}</span>
+</div>
+))}
+</div>
+{sel.preview&&<div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:13,padding:10}}><img src={sel.preview} style={{width:“100%”,borderRadius:8,maxHeight:200,objectFit:“contain”,display:“block”}}/></div>}
+</div>
+);
+return (
+<div>
+<div style={{fontSize:20,fontWeight:800,color:C.text,marginBottom:12}}>Job Log</div>
+{log.length===0&&<div style={{textAlign:“center”,padding:“46px 20px”,color:C.muted,fontSize:13,background:C.panel,borderRadius:13,border:`1px solid ${C.border}`}}>No jobs logged yet.</div>}
+{log.map(j=>(
+<div key={j.id} onClick={()=>setSel(j)} style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:12,padding:“11px 12px”,cursor:“pointer”,display:“flex”,alignItems:“center”,gap:10,marginBottom:7}}>
+{j.preview?<img src={j.preview} style={{width:40,height:40,borderRadius:7,objectFit:“cover”,border:`1px solid ${C.border}`,flexShrink:0}}/>
+:<div style={{width:40,height:40,borderRadius:7,background:C.panel2,display:“flex”,alignItems:“center”,justifyContent:“center”,fontSize:16,flexShrink:0}}>🖼</div>}
+<div style={{flex:1,minWidth:0}}>
+<div style={{fontWeight:700,color:C.text,fontSize:13,overflow:“hidden”,textOverflow:“ellipsis”,whiteSpace:“nowrap”}}>{j.name}</div>
+<div style={{fontSize:10,color:C.muted,marginTop:2}}>{j.w}“×{j.h}” · {j.copies} cop{j.copies===1?“y”:“ies”}</div>
+<div style={{fontSize:9,color:C.dim,marginTop:1}}>{j.timestamp}</div>
+</div>
+<Badge status={j.status}/>
+<span style={{color:C.muted,fontSize:16}}>›</span>
+</div>
+))}
+</div>
+);
+}
+
+// ══════════════════════════════════════════════════
+// EXPORT VIEW — live canvas nest with real art bitmaps
+// ══════════════════════════════════════════════════
+function ExportView({jobs,queue,settings,printer,onExported,alerts,onDismiss}) {
+const [flexi,setFlexi]         = useState(“FlexiPRINT”);
+const [incCut,setIncCut]       = useState(true);
+const [incReg,setIncReg]       = useState(true);
+const [incCrop,setIncCrop]     = useState(true);
+const [incIcc,setIncIcc]       = useState(true);
+const [incTicket,setIncTicket] = useState(true);
+const [sending,setSending]     = useState(false);
+const [done,setDone]           = useState(false);
+const allJobs   = useMemo(()=>[…jobs,…queue],[jobs,queue]);
+const total     = allJobs.reduce((a,j)=>a+Number(j.copies||1),0);
+
+// Merge export toggles into settings for NestWidget
+const exportRenderSettings = useMemo(()=>({
+…settings,
+showCut:incCut,
+regMarks:incReg,
+cropMarks:incCrop,
+}),[settings,incCut,incReg,incCrop]);
+
+const hasErrors=alerts.filter(a=>a.sev===“error”).length>0;
+
+const doExport=()=>{
+setSending(true);
+setTimeout(()=>{setSending(false);setDone(true);onExported&&onExported(allJobs);},1800);
+};
+
+return (
+<div>
+<AlertPanel alerts={alerts} onDismiss={onDismiss}/>
+
+```
+  {done&&(
+    <div style={{background:C.greenDim,border:`1px solid ${C.green}44`,borderRadius:12,padding:"12px 14px",marginBottom:10,display:"flex",gap:10,alignItems:"center"}}>
+      <span style={{fontSize:20}}>✅</span>
+      <div>
+        <div style={{fontWeight:700,color:C.green,fontSize:13}}>Exported to {flexi}</div>
+        <div style={{fontSize:11,color:C.muted}}>{total} copies · {allJobs.length} files · {settings.dpi} DPI</div>
+      </div>
+    </div>
+  )}
+
+  {/* ── LIVE NEST PREVIEW with real art bitmaps ── */}
+  <NestWidget jobs={allJobs} printer={printer} settings={exportRenderSettings} compact={false}/>
+
+  {/* Cut/mark options (affect live preview) */}
+  <Card title="Preview & Export Options" icon="⚙">
+    {[["Contour cut path",incCut,setIncCut],["Registration marks",incReg,setIncReg],["Crop marks",incCrop,setIncCrop],["Embed ICC profile",incIcc,setIncIcc],["Include job ticket",incTicket,setIncTicket]].map(([l,v,s])=>(
+      <div key={l} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"8px 0",borderBottom:`1px solid ${C.border}`}}>
+        <span style={{fontSize:13,color:C.text}}>{l}</span>
+        <Toggle val={v} set={s}/>
+      </div>
+    ))}
+    <div style={{marginTop:10}}>
+      <FL label="Send to"><Sel value={flexi} onChange={setFlexi} options={FLEXI}/></FL>
+    </div>
+  </Card>
+
+  {/* Job summary */}
+  <Card title="Job Summary" icon="📋" accent={C.blue}>
+    {[["Printer",printer.name],["Media",settings.media],["Resolution",settings.dpi+" DPI"],["Color",settings.colorMode],["OPUS",printer.hasOpus?settings.opusMode:"N/A"],["Cut",settings.defaultCut],["Bleed",settings.bleed+'"'],["White Ink",printer.hasWhite&&settings.whiteInk?"On":"Off"],["Files",allJobs.length],["Copies",total],["Nest Mode",settings.nestMode]].map(([k,v],i,a)=>(
+      <div key={k} style={{display:"flex",justifyContent:"space-between",padding:"7px 0",borderBottom:i<a.length-1?`1px solid ${C.border}`:"none"}}>
+        <span style={{fontSize:11,color:C.muted}}>{k}</span>
+        <span style={{fontSize:11,fontWeight:700,color:k==="Nest Efficiency"?C.green:C.text}}>{v}</span>
+      </div>
+    ))}
+  </Card>
+
+  {hasErrors&&(
+    <div style={{background:C.redDim,border:`1px solid ${C.red}44`,borderRadius:12,padding:"11px 13px",marginBottom:10,display:"flex",gap:10,alignItems:"center"}}>
+      <span style={{fontSize:16}}>⛔</span>
+      <div>
+        <div style={{fontWeight:700,color:C.red,fontSize:13}}>Export blocked — resolve errors above</div>
+        <div style={{fontSize:11,color:C.muted,marginTop:2}}>{alerts.filter(a=>a.sev==="error").length} critical issue{alerts.filter(a=>a.sev==="error").length>1?"s":""} detected</div>
+      </div>
+    </div>
+  )}
+
+  {/* ── 3 action options ── */}
+  <div style={{background:C.panel,border:`1px solid ${C.border}`,borderRadius:14,overflow:"hidden",marginBottom:0}}>
+    <div style={{padding:"10px 13px",borderBottom:`1px solid ${C.border}`,background:C.panel2}}>
+      <div style={{fontSize:10,fontWeight:700,color:C.muted,letterSpacing:"0.10em",textTransform:"uppercase"}}>Choose Output</div>
+    </div>
+
+    {/* Option 1 — Send to Print Queue */}
+    <div onClick={()=>{ if(!allJobs.length||hasErrors) return; onQueueFromExport&&onQueueFromExport(allJobs); }}
+      style={{display:"flex",alignItems:"center",gap:13,padding:"14px 14px",borderBottom:`1px solid ${C.border}`,cursor:(!allJobs.length||hasErrors)?"not-allowed":"pointer",opacity:(!allJobs.length||hasErrors)?0.35:1,transition:"background 0.15s"}}
+      onMouseEnter={e=>e.currentTarget.style.background="rgba(74,222,128,0.06)"}
+      onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+      <div style={{width:40,height:40,borderRadius:10,background:C.greenDim,border:`1px solid ${C.green}33`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,flexShrink:0}}>🖨</div>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontWeight:700,fontSize:14,color:C.green}}>Send to Print Queue</div>
+        <div style={{fontSize:11,color:C.muted,marginTop:2}}>Add {total} cop{total===1?"y":"ies"} to queue · print from HP {printer.short}</div>
+      </div>
+      <span style={{fontSize:18,color:C.green,opacity:0.6}}>›</span>
+    </div>
+
+    {/* Option 2 — Export to Flexi */}
+    <div onClick={()=>{ if(!allJobs.length||sending||hasErrors) return; doExport(); }}
+      style={{display:"flex",alignItems:"center",gap:13,padding:"14px 14px",borderBottom:`1px solid ${C.border}`,cursor:(!allJobs.length||hasErrors)?"not-allowed":"pointer",opacity:(!allJobs.length||hasErrors)?0.35:1,transition:"background 0.15s"}}
+      onMouseEnter={e=>e.currentTarget.style.background="rgba(200,212,220,0.05)"}
+      onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+      <div style={{width:40,height:40,borderRadius:10,background:"rgba(200,212,220,0.08)",border:`1px solid rgba(200,212,220,0.18)`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,flexShrink:0}}>↗</div>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontWeight:700,fontSize:14,color:C.accent}}>
+          {sending?"Preparing FlexiPDF…":`Export to ${flexi}`}
+        </div>
+        <div style={{fontSize:11,color:C.muted,marginTop:2}}>Send optimized nest to FlexiPRINT / RIP</div>
+      </div>
+      <div style={{flexShrink:0,minWidth:100}}>
+        <Sel value={flexi} onChange={setFlexi} options={FLEXI} style={{fontSize:11,padding:"5px 8px",paddingRight:24}}/>
+      </div>
+    </div>
+
+    {/* Option 3 — Save PDF */}
+    <div onClick={()=>{ if(!allJobs.length||hasErrors) return; }}
+      style={{display:"flex",alignItems:"center",gap:13,padding:"14px 14px",cursor:(!allJobs.length||hasErrors)?"not-allowed":"pointer",opacity:(!allJobs.length||hasErrors)?0.35:1,transition:"background 0.15s"}}
+      onMouseEnter={e=>e.currentTarget.style.background="rgba(125,211,252,0.05)"}
+      onMouseLeave={e=>e.currentTarget.style.background="transparent"}>
+      <div style={{width:40,height:40,borderRadius:10,background:C.blueDim,border:`1px solid rgba(125,211,252,0.2)`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:20,flexShrink:0}}>⬇</div>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontWeight:700,fontSize:14,color:C.blue}}>Save PDF</div>
+        <div style={{fontSize:11,color:C.muted,marginTop:2}}>Download press-ready FlexiPDF with marks</div>
+      </div>
+      <span style={{fontSize:18,color:C.blue,opacity:0.6}}>›</span>
+    </div>
+  </div>
+
+  <div style={{textAlign:"center",padding:"18px 0 4px",borderTop:`1px solid ${C.border}`,marginTop:14}}>
+    <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:8,marginBottom:5}}>
+      <SignForgeLogo size={14}/><span style={{fontSize:11,fontWeight:800,color:C.silver}}>SIGNFORGE</span>
+    </div>
+    <div style={{fontSize:9,color:C.dim}}>© 2026 Langley Designs · All rights reserved</div>
+  </div>
+</div>
+```
+
+);
+}
+
+// ══════════════════════════════════════════════════
+// APP ROOT
+// ══════════════════════════════════════════════════
+export default function App() {
+const [tab,setTab]         = useState(“optimize”);
+const [jobs,setJobs]       = useState([]);
+const [queue,setQueue]     = useState([]);
+const [log,setLog]         = useState([]);
+const [printerIdx,setPIdx] = useState(0);
+const [dismissed,setDismissed] = useState(new Set());
+const printer = PRINTERS[printerIdx];
+
+const [settings,setSettings]=useState({
+nestMode:“Tight Nest”,defaultCut:“Contour Cut”,
+spacing:“0.125”,bleed:“0.125”,maxLen:“120”,globalCopies:“1”,
+showCut:true,regMarks:true,cropMarks:true,weedBorder:false,
+media:“Vinyl 3mil Gloss”,dpi:“600”,passes:“2”,
+colorMode:“Vivid”,whiteInk:false,mirror:false,
+opusMode:“OPUS Enhanced”,inkOpt:true,headAlign:true,dryExtend:false,
+dryTemp:“65”,cureTemp:“80”,printSpeed:“70”,inkLimit:“80”,
+});
+
+// AI analysis — rerun whenever jobs, settings, or printer change
+const rawAlerts = useMemo(()=>analyzeConflicts(jobs,settings,printer),[jobs,settings,printer]);
+const alerts    = useMemo(()=>rawAlerts.filter(a=>!dismissed.has(a.id)),[rawAlerts,dismissed]);
+
+// Reset dismissals when settings change (so new alerts from setting changes reappear)
+const prevSettings = useRef(settings);
+useEffect(()=>{ if(prevSettings.current!==settings){setDismissed(new Set());prevSettings.current=settings;} },[settings]);
+
+const onDismiss = useCallback(id=>setDismissed(d=>new Set([…d,id])),[]);
+
+const onQueue=()=>{
+const items=jobs.map(j=>({…j,status:“queued”,progress:0,timestamp:tstamp(),
+printer:printer.name,dpi:settings.dpi,colorMode:settings.colorMode,
+opus:settings.opusMode,bleed:settings.bleed,nestMode:settings.nestMode}));
+setQueue(q=>[…q,…items]);
+setLog(l=>[…items,…l]);
+setJobs([]);
+setTab(“queue”);
+};
+const onExported=ej=>{
+setLog(l=>l.map(x=>ej.find(e=>e.id===x.id)?{…x,status:“exported”}:x));
+};
+
+const errs=alerts.filter(a=>a.sev===“error”).length;
+const BOT=62;
+
+return (
+<div style={{minHeight:“100vh”,maxWidth:430,margin:“0 auto”,background:C.bg,fontFamily:”-apple-system,‘SF Pro Text’,‘Helvetica Neue’,sans-serif”,color:C.text,display:“flex”,flexDirection:“column”}}>
+<style>{`*{-webkit-tap-highlight-color:transparent;box-sizing:border-box;} input,select{font-size:16px!important;} ::placeholder{color:#1e2830;} ::-webkit-scrollbar{display:none;} select option{background:#0c0f13;} @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.3}} input[type=number]::-webkit-inner-spin-button,input[type=number]::-webkit-outer-spin-button{-webkit-appearance:none;margin:0;} input[type=number]{-moz-appearance:textfield;} .sf-grid-bg { position: fixed; inset: 0; pointer-events: none; z-index: 0; background-color: transparent; background-image: linear-gradient(rgba(168,210,230,0.045) 1px, transparent 1px), linear-gradient(90deg, rgba(168,210,230,0.045) 1px, transparent 1px), linear-gradient(rgba(168,210,230,0.018) 1px, transparent 1px), linear-gradient(90deg, rgba(168,210,230,0.018) 1px, transparent 1px); background-size: 80px 80px, 80px 80px, 16px 16px, 16px 16px; background-position: -1px -1px, -1px -1px, -1px -1px, -1px -1px; mask-image: radial-gradient(ellipse 90% 100% at 50% 0%, rgba(0,0,0,0.55) 0%, rgba(0,0,0,0.18) 60%, transparent 100%); -webkit-mask-image: radial-gradient(ellipse 90% 100% at 50% 0%, rgba(0,0,0,0.55) 0%, rgba(0,0,0,0.18) 60%, transparent 100%); }`}</style>
+
+```
+  {/* Drafting grid paper background */}
+  <div className="sf-grid-bg"/>
+
+  {/* Ambient glows on top of grid */}
+  <div style={{position:"fixed",top:-100,right:-100,width:300,height:300,borderRadius:"50%",background:"rgba(100,160,200,0.04)",filter:"blur(90px)",pointerEvents:"none",zIndex:0}}/>
+  <div style={{position:"fixed",bottom:80,left:-80,width:260,height:260,borderRadius:"50%",background:"rgba(74,222,128,0.022)",filter:"blur(70px)",pointerEvents:"none",zIndex:0}}/>
+
+  {/* ── Header ── */}
+  <header style={{height:56,display:"flex",alignItems:"center",justifyContent:"space-between",padding:"0 15px",borderBottom:`1px solid ${C.border}`,position:"sticky",top:0,zIndex:50,background:"rgba(7,9,11,0.97)",backdropFilter:"blur(20px)",flexShrink:0}}>
+    <div style={{display:"flex",alignItems:"center",gap:10}}>
+      <div style={{width:34,height:34,borderRadius:9,background:"linear-gradient(145deg,#101820,#0c1318)",border:`1px solid ${C.borderHi}`,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>
+        <SignForgeLogo size={20}/>
+      </div>
+      <div>
+        <div style={{fontWeight:800,fontSize:14,color:C.text,letterSpacing:"0.06em",lineHeight:1}}>SIGNFORGE</div>
+        <div style={{fontSize:8,color:C.muted,letterSpacing:"0.08em",marginTop:1}}>WORKFLOW ENGINE</div>
+      </div>
+    </div>
+    <div style={{display:"flex",alignItems:"center",gap:6}}>
+      {/* Alert badge in header */}
+      {alerts.length>0&&(
+        <div onClick={()=>setTab(tab==="export"?"optimize":"export")}
+          style={{display:"flex",alignItems:"center",gap:4,cursor:"pointer",
+            background:errs>0?C.redDim:C.yellowDim,
+            border:`1px solid ${errs>0?C.red+"44":C.yellow+"44"}`,
+            borderRadius:20,padding:"4px 9px"}}>
+          <span style={{fontSize:10}}>{errs>0?"⛔":"⚠️"}</span>
+          <span style={{fontSize:10,color:errs>0?C.red:C.yellow,fontWeight:700}}>{alerts.length} issue{alerts.length>1?"s":""}</span>
+        </div>
+      )}
+      <div style={{display:"flex",alignItems:"center",gap:4,background:"rgba(74,222,128,0.08)",border:`1px solid rgba(74,222,128,0.15)`,borderRadius:20,padding:"5px 10px"}}>
+        <div style={{width:5,height:5,borderRadius:"50%",background:C.green,animation:"pulse 2.2s infinite"}}/>
+        <span style={{fontSize:10,color:C.green,fontWeight:700}}>{printer.short}</span>
+      </div>
+      {queue.length>0&&<div style={{width:18,height:18,borderRadius:"50%",background:"rgba(200,212,220,0.13)",border:`1px solid ${C.borderHi}`,display:"flex",alignItems:"center",justifyContent:"center",fontSize:9,fontWeight:800,color:C.silver}}>{queue.length}</div>}
+    </div>
+  </header>
+
+  {/* ── Main ── */}
+  <main style={{flex:1,overflowY:"auto",padding:`13px 13px ${BOT+14}px`,position:"relative",zIndex:1}}>
+    {tab==="optimize"&&<OptimizeView jobs={jobs} setJobs={setJobs} settings={settings} setSettings={setSettings} printer={printer} printerIdx={printerIdx} setPrinterIdx={setPIdx} onQueue={onQueue} alerts={alerts} onDismiss={onDismiss}/>}
+    {tab==="queue"   &&<QueueView queue={queue} setQueue={setQueue}/>}
+    {tab==="log"     &&<LogView log={log}/>}
+    {tab==="export"  &&<ExportView jobs={jobs} queue={queue} settings={settings} printer={printer} onExported={onExported} alerts={alerts} onDismiss={onDismiss}/>}
+  </main>
+
+  {/* ── Nav ── */}
+  <nav style={{position:"fixed",bottom:0,left:"50%",transform:"translateX(-50%)",width:"100%",maxWidth:430,height:BOT,background:"rgba(7,9,11,0.97)",borderTop:`1px solid ${C.border}`,display:"flex",alignItems:"center",zIndex:50,backdropFilter:"blur(20px)"}}>
+    {TABS.map(t=>(
+      <button key={t.id} onClick={()=>setTab(t.id)}
+        style={{flex:1,height:"100%",background:"none",border:"none",cursor:"pointer",display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",gap:3,fontFamily:"inherit",touchAction:"manipulation",color:tab===t.id?C.silver:C.muted,position:"relative",transition:"color 0.17s"}}>
+        <span style={{fontSize:15,lineHeight:1,opacity:tab===t.id?1:0.5}}>{t.icon}</span>
+        <span style={{fontSize:7,fontWeight:tab===t.id?700:500,letterSpacing:"0.08em"}}>{t.label}</span>
+        {tab===t.id&&<div style={{position:"absolute",bottom:0,width:18,height:2,background:C.silver,borderRadius:"2px 2px 0 0",opacity:0.65}}/>}
+        {/* Queue badge */}
+        {t.id==="queue"&&queue.length>0&&<div style={{position:"absolute",top:8,right:"calc(50% - 14px)",width:13,height:13,borderRadius:"50%",background:C.green,display:"flex",alignItems:"center",justifyContent:"center",fontSize:7,fontWeight:800,color:"#000"}}>{queue.length}</div>}
+        {/* Alert badge on optimize */}
+        {t.id==="optimize"&&alerts.length>0&&tab!=="optimize"&&<div style={{position:"absolute",top:8,right:"calc(50% - 14px)",width:13,height:13,borderRadius:"50%",background:errs>0?C.red:C.yellow,display:"flex",alignItems:"center",justifyContent:"center",fontSize:7,fontWeight:800,color:"#000"}}>{alerts.length}</div>}
+      </button>
+    ))}
+  </nav>
+</div>
+```
+
+);
+}
